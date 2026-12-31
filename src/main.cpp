@@ -1,16 +1,30 @@
 #include <Arduino.h>
+#if CONFIG_IDF_TARGET_ESP32S31
+#include <BLE.h>
+#else
 #include <BLEDevice.h>
 #include <BLEHIDDevice.h>
 #include <BLE2902.h>
 #include <BLESecurity.h>
 #include <esp_gap_ble_api.h>
+#endif
 #include <atomic>
 #include "touch_report.h"
 
 static constexpr const char *VERSION = "0.1.0";
+#if CONFIG_IDF_TARGET_ESP32S31
+static BLEServer server;
+static BLECharacteristic inputReport;
+static std::atomic<uint16_t> peer{UINT16_MAX};
+static bool subscribed() {
+  return peer != UINT16_MAX && inputReport.isSubscribed(peer.load());
+}
+#else
 static BLEServer *server;
 static BLECharacteristic *inputReport;
 static BLE2902 *subscription;
+static bool subscribed() { return subscription->getNotifications(); }
+#endif
 static std::atomic<bool> connected{false};
 static std::atomic<bool> authenticated{false};
 static std::atomic<bool> connectionChanged{false};
@@ -30,7 +44,7 @@ struct Gesture {
 } gesture;
 
 static bool ready() {
-  return connected && authenticated && subscription->getNotifications();
+  return connected && authenticated && subscribed();
 }
 
 static void status() {
@@ -39,7 +53,7 @@ static void status() {
                 "\"ready\":%s,\"reports\":%lu,\"gesture\":%s}\n",
                 VERSION, deviceName, connected ? "true" : "false",
                 authenticated ? "true" : "false",
-                subscription->getNotifications() ? "true" : "false",
+                subscribed() ? "true" : "false",
                 ready() ? "true" : "false", (unsigned long)sentReports,
                 gesture.active ? "true" : "false");
 }
@@ -52,8 +66,15 @@ static void sendTouch() {
   if (!ready()) return;
   uint8_t report[13];
   encodeTouchReport(points, report);
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (!inputReport.notify(peer.load(), report, sizeof(report))) {
+    error("touch_notification_failed");
+    return;
+  }
+#else
   inputReport->setValue(report, sizeof(report));
   inputReport->notify();
+#endif
   ++sentReports;
 }
 
@@ -63,6 +84,7 @@ static void releaseAll() {
   sendTouch();
 }
 
+#if !CONFIG_IDF_TARGET_ESP32S31
 class ConnectionCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *) override {
     connected = true;
@@ -86,6 +108,8 @@ class SecurityCallbacks : public BLESecurityCallbacks {
   }
 };
 
+#endif
+
 static bool coordinate(int value) { return value >= 0 && value <= 1000; }
 
 static void startGesture(const TouchPoint from[2], const TouchPoint to[2], uint32_t duration) {
@@ -104,6 +128,10 @@ static void startGesture(const TouchPoint from[2], const TouchPoint to[2], uint3
 
 static void clearBonds() {
   releaseAll();
+#if CONFIG_IDF_TARGET_ESP32S31
+  if (connected && !server.disconnect(peer.load())) { error("disconnect_failed"); return; }
+  if (!BLE.getSecurity().deleteAllBonds()) { error("unpair_failed"); return; }
+#else
   if (connected) server->disconnect(server->getConnId());
   int count = esp_ble_get_bond_device_num();
   if (count > 0) {
@@ -114,6 +142,7 @@ static void clearBonds() {
     }
     free(devices);
   }
+#endif
   Serial.println("{\"event\":\"unpaired\"}");
 }
 
@@ -182,6 +211,44 @@ static void command(char *line) {
 void setup() {
   Serial.begin(115200);
   Serial.setTimeout(0);
+#if CONFIG_IDF_TARGET_ESP32S31
+  snprintf(deviceName, sizeof(deviceName), "S31-Touch-%04X", (unsigned)((ESP.getEfuseMac() >> 32) & 0xFFFF));
+  if (!BLE.begin(deviceName)) { error("ble_init_failed"); return; }
+  auto security = BLE.getSecurity();
+  security.setIOCapability(BLEIOCapability::NoInputNoOutput);
+  security.setAuthenticationMode(true, false, true);
+  security.onAuthenticationComplete([](const BLEConnInfo &conn, bool ok) {
+    if (peer == conn.getHandle()) authenticated = ok && conn.isEncrypted();
+  });
+  server = BLE.createServer();
+  server.onConnect([](BLEServer, const BLEConnInfo &conn) {
+    peer = conn.getHandle();
+    authenticated = conn.isEncrypted();
+    connected = true;
+    connectionChanged = true;
+  });
+  server.onDisconnect([](BLEServer, const BLEConnInfo &, uint8_t) {
+    connected = false;
+    authenticated = false;
+    peer = UINT16_MAX;
+    connectionChanged = true;
+  });
+  BLEHIDDevice hid(server);
+  hid.manufacturer("S31 Touch Demo");
+  hid.pnp(2, 0, 1, 0x0100);
+  hid.hidInfo(0, 2);
+  hid.reportMap(TOUCH_REPORT_MAP, sizeof(TOUCH_REPORT_MAP));
+  inputReport = hid.inputReport(1);
+  uint8_t maximum = 2;
+  hid.featureReport(2).setValue(&maximum, 1);
+  hid.setBatteryLevel(100);
+  if (!server.start()) { error("hid_start_failed"); return; }
+  auto advertising = BLE.getAdvertising();
+  advertising.setAppearance(0x03C0);
+  advertising.addServiceUUID(BLEUUID(uint16_t(0x1812)));
+  advertising.setScanResponse(true);
+  if (!advertising.start()) { error("advertising_failed"); return; }
+#else
   snprintf(deviceName, sizeof(deviceName), "C3-Touch-%04X", (unsigned)((ESP.getEfuseMac() >> 32) & 0xFFFF));
   BLEDevice::init(deviceName);
   BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
@@ -213,6 +280,7 @@ void setup() {
   advertising->setMinPreferred(0x06);
   advertising->setMaxPreferred(0x12);
   advertising->start();
+#endif
   status();
 }
 
@@ -234,8 +302,12 @@ void loop() {
     gesture.active = false;
     points[0].down = points[1].down = false;
     if (!connected) {
+#if CONFIG_IDF_TARGET_ESP32S31
+      if (!BLE.startAdvertising()) error("advertising_failed");
+#else
       subscription->setNotifications(false);
       BLEDevice::startAdvertising();
+#endif
     }
     status();
   }
