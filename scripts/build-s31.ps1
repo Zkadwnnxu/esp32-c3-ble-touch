@@ -19,11 +19,11 @@ try {
     & $ArduinoCli compile --jobs 6 --fqbn "${Board}:FlashSize=16M,PartitionScheme=default_8MB" --output-dir $Output @options $sketch
     if ($LASTEXITCODE -ne 0) { throw "S31 compilation failed (exit $LASTEXITCODE)." }
 } finally {
-    # Delete only the two staged source copies and the empty sketch.
-    foreach ($name in "S31Touch.ino", "main.cpp", "touch_report.h") {
-        $file = Join-Path $sketch $name
-        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+    # The ESP32 core also exports binaries inside the temporary sketch.
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+    $resolved = (Resolve-Path -LiteralPath $stage).Path
+    if ((Split-Path $resolved) -ne $tempRoot -or (Split-Path -Leaf $resolved) -notmatch '^s31-build-[0-9a-f-]{36}$') {
+        throw "Unexpected staging directory: $resolved"
     }
-    [IO.Directory]::Delete($sketch)
-    [IO.Directory]::Delete($stage)
+    Remove-Item -LiteralPath $resolved -Recurse -Force
 }
