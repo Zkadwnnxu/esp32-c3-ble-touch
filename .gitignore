@@ -11,3 +11,4 @@ android-assist/local.properties
 desktop-monitor/build/
 desktop-monitor/dist/
 desktop-monitor/*.spec
+build-s31/
